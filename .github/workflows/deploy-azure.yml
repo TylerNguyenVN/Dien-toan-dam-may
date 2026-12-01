@@ -71,7 +71,7 @@ jobs:
   deploy:
     name: Import to ACR & Deploy to Azure Container Apps
     needs: build-image
-    if: github.event_name != 'pull_request' && secrets.AZURE_CREDENTIALS != ''
+    if: github.event_name != 'pull_request' && vars.AZURE_ACR_NAME != ''
     runs-on: ubuntu-latest
     steps:
       - name: Azure Login
