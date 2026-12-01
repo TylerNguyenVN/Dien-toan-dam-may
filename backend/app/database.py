@@ -1,4 +1,4 @@
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import sessionmaker, declarative_base
 from backend.app.config import settings
 
@@ -24,6 +24,26 @@ if settings.DATABASE_URL.startswith("sqlite"):
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
+
+
+def ensure_schema() -> None:
+    """Create tables and apply safe additive migrations for local SQLite databases."""
+    Base.metadata.create_all(bind=engine)
+    if settings.DATABASE_URL.startswith("sqlite"):
+        with engine.begin() as conn:
+            cols = {
+                row[1]
+                for row in conn.execute(text("PRAGMA table_info(ingestion_jobs);")).fetchall()
+            }
+            if cols:
+                if "attempt_count" not in cols:
+                    conn.execute(text("ALTER TABLE ingestion_jobs ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0;"))
+                if "dedup_key" not in cols:
+                    conn.execute(text("ALTER TABLE ingestion_jobs ADD COLUMN dedup_key VARCHAR(128);"))
+                if "created_at" not in cols:
+                    conn.execute(text("ALTER TABLE ingestion_jobs ADD COLUMN created_at DATETIME;"))
+                    conn.execute(text("UPDATE ingestion_jobs SET created_at = CURRENT_TIMESTAMP WHERE created_at IS NULL;"))
+
 
 def get_db():
     db = SessionLocal()

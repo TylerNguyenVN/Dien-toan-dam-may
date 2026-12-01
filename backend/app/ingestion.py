@@ -1,48 +1,67 @@
 import csv
 import json
 import time
-from datetime import datetime, timezone
-from pathlib import Path
+from datetime import timezone
 from typing import Optional
 
 from sqlalchemy.orm import Session
-from sqlalchemy import func
 
-from backend.app.config import settings
-from backend.app.models import Dataset, IngestionJob, ValidationError, AggregateVersion, utc_now
-from backend.app.validator import RowValidator, ALLOWED_CATEGORIES
+from backend.app.models import (
+    AggregateVersion,
+    Dataset,
+    IngestionJob,
+    ProcessedMessage,
+    ValidationError,
+    utc_now,
+)
+from backend.app.observability import log_event
+from backend.app.storage import storage_client
+from backend.app.validator import ALLOWED_CATEGORIES, RowValidator
+
 
 class IngestionEngine:
     def __init__(self, db: Session):
         self.db = db
 
-    def process_job(self, job_id: str, fail_at_row: Optional[int] = None) -> dict:
+    def process_job(
+        self,
+        job_id: str,
+        fail_at_row: Optional[int] = None,
+        dedup_key: Optional[str] = None,
+    ) -> dict:
         """
-        Processes an ingestion job synchronously or inside a background worker.
-        Supports atomic publishing and simulated failure injection for failure drills.
+        Processes an ingestion job inside a background task or queue worker.
+        Supports consumer deduplication, atomic snapshot publishing, and simulated crash injection.
         """
         job = self.db.query(IngestionJob).filter(IngestionJob.id == job_id).first()
         if not job:
             raise ValueError(f"IngestionJob {job_id} not found.")
 
-        # Idempotency check: if job is already completed, do not re-run or double count
-        if job.status == "COMPLETED":
+        effective_dedup_key = dedup_key or job.dedup_key or f"job:{job.id}"
+
+        # Idempotency check: job already COMPLETED or dedup_key already recorded
+        already_processed = (
+            self.db.query(ProcessedMessage)
+            .filter(ProcessedMessage.dedup_key == effective_dedup_key)
+            .first()
+        )
+        if job.status == "COMPLETED" or already_processed is not None:
+            log_event(
+                "INFO",
+                "JOB_IDEMPOTENT_SKIP",
+                job_id=job.id,
+                dataset_id=job.dataset_id,
+                dedup_key=effective_dedup_key,
+            )
             return {
                 "job_id": job.id,
                 "status": "COMPLETED",
-                "message": "Job already completed (idempotent no-op)."
+                "message": "Job already completed (idempotent no-op).",
             }
 
         dataset = self.db.query(Dataset).filter(Dataset.id == job.dataset_id).first()
         if not dataset:
             raise ValueError(f"Dataset {job.dataset_id} not found.")
-
-        csv_path = Path(dataset.storage_path)
-        if not csv_path.exists():
-            job.status = "FAILED"
-            job.error_message = f"CSV file not found at {csv_path}"
-            self.db.commit()
-            raise FileNotFoundError(f"File not found: {csv_path}")
 
         # Determine next version number for this dataset
         latest_ver = (
@@ -54,7 +73,11 @@ class IngestionEngine:
         next_version_num = (latest_ver.version_number + 1) if latest_ver else 1
 
         # Create or reuse AggregateVersion in BUILDING state
-        agg_version = self.db.query(AggregateVersion).filter(AggregateVersion.job_id == job.id).first()
+        agg_version = (
+            self.db.query(AggregateVersion)
+            .filter(AggregateVersion.job_id == job.id)
+            .first()
+        )
         if not agg_version:
             agg_version = AggregateVersion(
                 dataset_id=dataset.id,
@@ -64,13 +87,26 @@ class IngestionEngine:
                 grand_total_amount_minor=0,
                 category_summaries_json="{}",
                 quarantined_total=0,
-                accepted_total=0
+                accepted_total=0,
             )
             self.db.add(agg_version)
 
+        # Clear any partial errors from a previous crashed attempt of the same job
+        self.db.query(ValidationError).filter(ValidationError.job_id == job.id).delete()
+
         job.status = "RUNNING"
+        job.attempt_count = (job.attempt_count or 0) + 1
+        job.error_message = None
         job.started_at = utc_now()
         self.db.commit()
+
+        log_event(
+            "INFO",
+            "JOB_STARTED",
+            job_id=job.id,
+            dataset_id=dataset.id,
+            attempt=job.attempt_count,
+        )
 
         start_perf_time = time.perf_counter()
         validator = RowValidator()
@@ -80,84 +116,82 @@ class IngestionEngine:
         grand_total_amount = 0
         accepted_count = 0
         quarantined_count = 0
-        processed_bytes = 0
-
         validation_errors_to_create = []
 
         try:
-            with open(csv_path, mode="r", encoding="utf-8", newline="") as f:
-                reader = csv.DictReader(f)
-                
-                # Check header columns
-                expected_headers = {"event_id", "category", "timestamp_utc", "amount_minor"}
-                if not reader.fieldnames or not expected_headers.issubset(set(reader.fieldnames)):
-                    raise ValueError(f"CSV header missing required columns. Got: {reader.fieldnames}")
+            with storage_client.open_csv_local_path(dataset.storage_path) as csv_path:
+                if not csv_path.exists():
+                    raise FileNotFoundError(f"CSV file not found at {csv_path}")
 
-                row_idx = 0
-                for row in reader:
-                    row_idx += 1
-                    
-                    # Simulated crash injection for Failure Drill requirement
-                    if fail_at_row is not None and row_idx >= fail_at_row:
-                        job.status = "FAILED"
-                        job.error_message = f"Injected crash drill at row {row_idx}"
-                        job.finished_at = utc_now()
-                        self.db.commit()
-                        raise RuntimeError(f"Failure drill: Worker abruptly crashed midway at row {row_idx}.")
+                processed_bytes = csv_path.stat().st_size
+                with open(csv_path, mode="r", encoding="utf-8", newline="") as f:
+                    reader = csv.DictReader(f)
 
-                    is_valid, err_code, err_msg, amount_val, cat = validator.validate_row(row, row_idx)
+                    expected_headers = {"event_id", "category", "timestamp_utc", "amount_minor"}
+                    if not reader.fieldnames or not expected_headers.issubset(set(reader.fieldnames)):
+                        raise ValueError(f"CSV header missing required columns. Got: {reader.fieldnames}")
 
-                    if is_valid:
-                        accepted_count += 1
-                        category_counts[cat] += 1
-                        category_sums[cat] += amount_val
-                        grand_total_amount += amount_val
-                    else:
-                        quarantined_count += 1
-                        validation_errors_to_create.append(
-                            ValidationError(
-                                job_id=job.id,
-                                row_number=row_idx,
-                                event_id=row.get("event_id"),
-                                error_code=err_code,
-                                error_message=err_msg,
-                                raw_payload=json.dumps(row)
+                    row_idx = 0
+                    for row in reader:
+                        row_idx += 1
+
+                        # Simulated crash injection for Failure Drill requirement
+                        if fail_at_row is not None and row_idx >= fail_at_row:
+                            raise RuntimeError(
+                                f"Failure drill: Worker abruptly crashed midway at row {row_idx}."
                             )
+
+                        is_valid, err_code, err_msg, amount_val, cat = validator.validate_row(
+                            row, row_idx
                         )
 
-                    # Update progress periodically
-                    if row_idx % 20000 == 0:
-                        job.rows_total = row_idx
-                        job.rows_accepted = accepted_count
-                        job.rows_quarantined = quarantined_count
-                        self.db.commit()
+                        if is_valid:
+                            accepted_count += 1
+                            category_counts[cat] += 1
+                            category_sums[cat] += amount_val
+                            grand_total_amount += amount_val
+                        else:
+                            quarantined_count += 1
+                            validation_errors_to_create.append(
+                                ValidationError(
+                                    job_id=job.id,
+                                    row_number=row_idx,
+                                    event_id=row.get("event_id"),
+                                    error_code=err_code,
+                                    error_message=err_msg,
+                                    raw_payload=json.dumps(row),
+                                )
+                            )
 
-            # Batch insert validation errors if any (up to 5,000 to keep DB lean)
+                        if row_idx % 20000 == 0:
+                            job.rows_total = row_idx
+                            job.rows_accepted = accepted_count
+                            job.rows_quarantined = quarantined_count
+                            self.db.commit()
+
+            # Batch insert validation errors (cap at 5,000 rows to keep DB lean)
             if validation_errors_to_create:
                 self.db.bulk_save_objects(validation_errors_to_create[:5000])
 
             elapsed = max(time.perf_counter() - start_perf_time, 0.001)
             rows_per_second = row_idx / elapsed
-            processed_bytes = csv_path.stat().st_size
 
-            # Build category summary JSON
             cat_summary = {
                 cat: {
                     "count": category_counts[cat],
-                    "total_amount_minor": category_sums[cat]
+                    "total_amount_minor": category_sums[cat],
                 }
                 for cat in ALLOWED_CATEGORIES
             }
 
-            # Atomic transition to PUBLISHED
+            now = utc_now()
             agg_version.grand_total_amount_minor = grand_total_amount
             agg_version.category_summaries_json = json.dumps(cat_summary)
             agg_version.accepted_total = accepted_count
             agg_version.quarantined_total = quarantined_count
             agg_version.status = "PUBLISHED"
-            agg_version.published_at = utc_now()
+            agg_version.published_at = now
 
-            # Complete job
             job.status = "COMPLETED"
             job.progress_percent = 100.0
             job.rows_total = row_idx
@@ -165,12 +199,23 @@ class IngestionEngine:
             job.rows_quarantined = quarantined_count
             job.processed_bytes = processed_bytes
             job.rows_per_second = round(rows_per_second, 2)
-            job.finished_at = utc_now()
+            job.finished_at = now
+
+            # Record consumer deduplication key in the exact same transaction
+            if not (
+                self.db.query(ProcessedMessage)
+                .filter(ProcessedMessage.dedup_key == effective_dedup_key)
+                .first()
+            ):
+                self.db.add(
+                    ProcessedMessage(
+                        dedup_key=effective_dedup_key,
+                        job_id=job.id,
+                    )
+                )
 
             self.db.commit()
 
-            # Write downloadable result file
-            summary_output_path = settings.STORAGE_DIR / f"result_summary_{dataset.id}_v{agg_version.version_number}.json"
             summary_data = {
                 "dataset_id": dataset.id,
                 "dataset_name": dataset.name,
@@ -183,11 +228,31 @@ class IngestionEngine:
                     "rows_accepted": accepted_count,
                     "rows_quarantined": quarantined_count,
                     "grand_total_amount_minor": grand_total_amount,
-                    "category_summaries": cat_summary
-                }
+                    "category_summaries": cat_summary,
+                },
             }
-            with open(summary_output_path, "w", encoding="utf-8") as sf:
-                json.dump(summary_data, sf, indent=2)
+            summary_storage_path = storage_client.save_summary_json(
+                dataset.id, agg_version.version_number, summary_data
+            )
+
+            created_at = job.created_at or now
+            if created_at.tzinfo is None:
+                created_at = created_at.replace(tzinfo=timezone.utc)
+            job_age_seconds = round(max((now - created_at).total_seconds(), 0.0), 3)
+
+            log_event(
+                "INFO",
+                "JOB_COMPLETED",
+                job_id=job.id,
+                dataset_id=dataset.id,
+                version_number=agg_version.version_number,
+                rows_total=row_idx,
+                rows_accepted=accepted_count,
+                rows_quarantined=quarantined_count,
+                rows_per_second=job.rows_per_second,
+                processed_bytes=processed_bytes,
+                job_age_seconds=job_age_seconds,
+            )
 
             return {
                 "job_id": job.id,
@@ -199,13 +264,22 @@ class IngestionEngine:
                 "rows_quarantined": quarantined_count,
                 "grand_total_amount_minor": grand_total_amount,
                 "rows_per_second": job.rows_per_second,
-                "result_download_path": str(summary_output_path)
+                "result_download_path": summary_storage_path,
             }
 
         except Exception as ex:
             self.db.rollback()
-            job.status = "FAILED"
-            job.error_message = str(ex)
-            job.finished_at = utc_now()
-            self.db.commit()
+            job = self.db.query(IngestionJob).filter(IngestionJob.id == job_id).first()
+            if job:
+                job.status = "FAILED"
+                job.error_message = str(ex)
+                job.finished_at = utc_now()
+                self.db.commit()
+            log_event(
+                "ERROR",
+                "JOB_FAILED",
+                job_id=job_id,
+                dataset_id=dataset.id,
+                error_message=str(ex),
+            )
             raise

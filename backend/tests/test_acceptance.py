@@ -4,8 +4,9 @@ from pathlib import Path
 import pytest
 
 from backend.app.database import engine, Base, SessionLocal
-from backend.app.models import Dataset, IngestionJob, AggregateVersion, ValidationError
+from backend.app.models import Dataset, IngestionJob, AggregateVersion, ValidationError, OutboxEvent, ProcessedMessage
 from backend.app.ingestion import IngestionEngine
+from backend.app.queue import enqueue_outbox_event
 from backend.app.config import settings
 
 @pytest.fixture(scope="module")
@@ -147,6 +148,19 @@ def test_failure_drill_and_resilient_publishing(setup_db):
         assert published_v1.status == "PUBLISHED"
         assert published_v1.grand_total_amount_minor == v1_grand_total
 
-        print("\n[FAILURE DRILL PASSED] Crash midway contained. Published dashboard version remains completely readable.")
+        # Recovery: enqueue outbox event and retry failed job without fail_at_row -> publishes v2
+        enqueue_outbox_event(db, job_id=crash_job.id, dedup_key=f"job:{crash_job.id}:recover")
+        db.commit()
+        recovery_result = engine_runner.process_job(crash_job.id, dedup_key=f"job:{crash_job.id}:recover")
+        assert recovery_result["status"] == "COMPLETED"
+        assert recovery_result["version_number"] == 2
+        assert recovery_result["grand_total_amount_minor"] == v1_grand_total
+
+        outbox_rows = db.query(OutboxEvent).all()
+        processed_rows = db.query(ProcessedMessage).all()
+        assert len(outbox_rows) >= 1
+        assert len(processed_rows) >= 1
+
+        print("\n[FAILURE DRILL PASSED] Crash midway contained. Published dashboard remained readable and recovered cleanly to v2.")
     finally:
         db.close()

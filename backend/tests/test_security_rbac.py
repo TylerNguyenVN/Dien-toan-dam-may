@@ -7,6 +7,19 @@ def client():
     with TestClient(app) as c:
         yield c
 
+def test_missing_token_direct_api_call_rejected(client):
+    """
+    Project requirement:
+    Missing credentials must receive 401 Unauthorized (no unauthenticated fallback).
+    """
+    response = client.post(
+        "/api/v1/datasets/upload",
+        files={"file": ("test.csv", b"event_id,category,timestamp_utc,amount_minor\n", "text/csv")}
+    )
+    assert response.status_code == 401
+    assert "Unauthorized" in response.json()["detail"]
+
+
 def test_unauthorized_direct_api_call_rejected(client):
     """
     Project requirement:
@@ -21,6 +34,18 @@ def test_unauthorized_direct_api_call_rejected(client):
     assert response.status_code == 401
     assert "Unauthorized" in response.json()["detail"]
     print("\n[RBAC TEST 1 PASSED] 401 Unauthorized on invalid direct API credentials.")
+
+
+def test_retry_endpoint_enforces_rbac(client):
+    """Retry operator endpoint must enforce 401 when unauthenticated and 403 for Analyst."""
+    res_no_auth = client.post("/api/v1/jobs/non-existent-id/retry")
+    assert res_no_auth.status_code == 401
+
+    res_analyst = client.post(
+        "/api/v1/jobs/non-existent-id/retry",
+        headers={"Authorization": "Bearer analyst-token-2026"},
+    )
+    assert res_analyst.status_code == 403
 
 def test_analyst_forbidden_from_upload(client):
     """

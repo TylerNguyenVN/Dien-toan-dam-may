@@ -30,6 +30,7 @@ def test_2_process_and_10_concurrent_readers(client):
     with open(csv_file_path, "rb") as f:
         upload_res = client.post(
             "/api/v1/datasets/upload",
+            headers={"Authorization": "Bearer owner-token-2026"},
             files={"file": ("benchmark_100k.csv", f, "text/csv")},
             data={"name": "Concurrency Benchmark Test"}
         )

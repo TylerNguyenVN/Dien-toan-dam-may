@@ -22,6 +22,8 @@ class IngestionJobResponse(BaseModel):
     rows_accepted: int
     rows_quarantined: int
     rows_per_second: float
+    attempt_count: int = 0
+    created_at: Optional[datetime] = None
     started_at: Optional[datetime] = None
     finished_at: Optional[datetime] = None
     error_message: Optional[str] = None
@@ -53,3 +55,9 @@ class SystemMetricsResponse(BaseModel):
     total_rows_processed: int
     active_jobs: int
     avg_throughput_rows_sec: float
+    failed_jobs: int = 0
+    validation_error_count: int = 0
+    total_processed_bytes: int = 0
+    p95_dashboard_latency_ms: float = 0.0
+    queue_backend: str = "local"
+    storage_backend: str = "local"

@@ -1,38 +1,40 @@
-import hashlib
 import json
-import os
-import shutil
 import time
+import uuid
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, UploadFile, File, Form, Depends, HTTPException, BackgroundTasks, status, Query
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, FileResponse, HTMLResponse, StreamingResponse
-from sqlalchemy.orm import Session
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from sqlalchemy import func
+from sqlalchemy.orm import Session
 
+from backend.app.auth import DEMO_USERS, User, get_current_user, require_dataset_owner
 from backend.app.config import settings
-from backend.app.database import engine, Base, get_db
-from backend.app.models import Dataset, IngestionJob, AggregateVersion, ValidationError, utc_now
+from backend.app.database import Base, engine, ensure_schema, get_db
 from backend.app.ingestion import IngestionEngine
+from backend.app.models import AggregateVersion, Dataset, IngestionJob, OutboxEvent, ValidationError, utc_now
+from backend.app.observability import RequestContextMiddleware, dashboard_latency_tracker, log_event
+from backend.app.queue import enqueue_outbox_event, relay_pending_outbox_events
 from backend.app.schemas import (
+    DashboardResponse,
     DatasetResponse,
     IngestionJobResponse,
-    DashboardResponse,
-    SystemMetricsResponse
+    SystemMetricsResponse,
 )
-from backend.app.auth import require_dataset_owner, get_current_user, User, DEMO_USERS
+from backend.app.storage import storage_client
 
-# Initialize database schema tables
-Base.metadata.create_all(bind=engine)
+# Initialize database schema tables & safe additive SQLite migrations
+ensure_schema()
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
     version=settings.VERSION,
-    description="CSV Analytics Dashboard Backend with Asynchronous Ingestion & Atomic Versioning"
+    description="CSV Analytics Dashboard Backend with Asynchronous Ingestion, Durable Outbox & Atomic Versioning",
 )
 
+app.add_middleware(RequestContextMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,
@@ -43,62 +45,65 @@ app.add_middleware(
 
 SERVER_START_TIME = time.time()
 
-def run_background_ingestion(job_id: str, fail_at_row: Optional[int] = None):
-    """Worker function executed in background task or queue worker."""
+
+def run_background_ingestion(
+    job_id: str,
+    fail_at_row: Optional[int] = None,
+    dedup_key: Optional[str] = None,
+):
+    """Worker function executed in local BackgroundTasks fallback."""
     from backend.app.database import SessionLocal
+
     db = SessionLocal()
     try:
         engine_runner = IngestionEngine(db)
-        engine_runner.process_job(job_id, fail_at_row=fail_at_row)
+        engine_runner.process_job(job_id, fail_at_row=fail_at_row, dedup_key=dedup_key)
     except Exception as ex:
-        print(f"[ALERT] Ingestion worker encountered failure for job {job_id}: {ex}")
+        log_event("ERROR", "LOCAL_BACKGROUND_WORKER_ERROR", job_id=job_id, error=str(ex))
     finally:
         db.close()
+
 
 @app.get("/health", tags=["System"])
 def health_check():
     return {
         "status": "healthy",
         "service": settings.PROJECT_NAME,
+        "environment": settings.ENVIRONMENT,
+        "storage_backend": settings.effective_storage_backend,
+        "queue_backend": settings.effective_queue_backend,
         "schema_version": settings.SCHEMA_VERSION,
-        "timestamp": utc_now().isoformat()
+        "timestamp": utc_now().isoformat(),
     }
+
 
 @app.post("/api/v1/datasets/upload", response_model=dict, status_code=status.HTTP_202_ACCEPTED, tags=["Datasets"])
 async def upload_dataset(
+    request: Request,
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     name: Optional[str] = Form(None),
     fail_at_row: Optional[int] = Form(None),
     current_user: User = Depends(require_dataset_owner),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
     """
-    Accepts CSV upload, writes stream to storage, computes SHA-256 checksum,
-    registers Dataset and queues asynchronous IngestionJob.
-    Supports fail_at_row for Failure Drill demonstration.
+    Accepts CSV upload, streams to private storage (Azure Blob or local), computes SHA-256 checksum,
+    commits Dataset + IngestionJob + OutboxEvent atomically, and dispatches to Azure Service Bus or local worker.
     """
-    if not file.filename.endswith(".csv"):
+    if not file.filename or not file.filename.endswith(".csv"):
         raise HTTPException(status_code=400, detail="Only .csv files are supported.")
 
+    request_id = getattr(request.state, "request_id", str(uuid.uuid4()))
     dataset_name = name or Path(file.filename).stem
-    temp_target_path = settings.STORAGE_DIR / f"{int(time.time())}_{file.filename}"
 
-    hasher = hashlib.sha256()
-    file_size = 0
+    storage_path, file_checksum, file_size = await storage_client.save_raw_csv_upload(file)
 
-    with open(temp_target_path, "wb") as buffer:
-        while chunk := await file.read(65536):
-            hasher.update(chunk)
-            file_size += len(chunk)
-            buffer.write(chunk)
-
-    file_checksum = hasher.hexdigest()
-
-    # Check if this exact checksum already exists
     existing_dataset = db.query(Dataset).filter(Dataset.source_checksum == file_checksum).first()
     if existing_dataset:
         dataset = existing_dataset
+        if not dataset.storage_path:
+            dataset.storage_path = storage_path
     else:
         dataset = Dataset(
             name=dataset_name,
@@ -106,33 +111,177 @@ async def upload_dataset(
             source_checksum=file_checksum,
             schema_version=settings.SCHEMA_VERSION,
             file_size_bytes=file_size,
-            storage_path=str(temp_target_path.resolve())
+            storage_path=storage_path,
         )
         db.add(dataset)
-        db.commit()
-        db.refresh(dataset)
+        db.flush()
 
-    # Create new IngestionJob
+    job_id = str(uuid.uuid4())
+    dedup_key = f"job:{job_id}:attempt:1"
     job = IngestionJob(
+        id=job_id,
         dataset_id=dataset.id,
         status="PENDING",
-        processed_bytes=file_size
+        processed_bytes=file_size,
+        dedup_key=dedup_key,
     )
     db.add(job)
+
+    outbox_evt = enqueue_outbox_event(
+        db=db,
+        job_id=job.id,
+        dedup_key=dedup_key,
+        fail_at_row=fail_at_row,
+        request_id=request_id,
+    )
+    # Atomic commit of business state + outbox intent
     db.commit()
     db.refresh(job)
 
-    # Enqueue background ingestion worker
-    background_tasks.add_task(run_background_ingestion, job.id, fail_at_row=fail_at_row)
+    if settings.effective_queue_backend == "azure_servicebus":
+        relay_pending_outbox_events(db, limit=10)
+    else:
+        outbox_evt.status = "PUBLISHED"
+        outbox_evt.published_at = utc_now()
+        db.commit()
+        background_tasks.add_task(
+            run_background_ingestion,
+            job.id,
+            fail_at_row=fail_at_row,
+            dedup_key=dedup_key,
+        )
+
+    log_event(
+        "INFO",
+        "UPLOAD_ACCEPTED",
+        request_id=request_id,
+        dataset_id=dataset.id,
+        job_id=job.id,
+        actor=current_user.username,
+        queue_backend=settings.effective_queue_backend,
+        storage_backend=settings.effective_storage_backend,
+    )
 
     return {
         "dataset_id": dataset.id,
         "job_id": job.id,
+        "request_id": request_id,
         "status": "PENDING",
         "message": "File accepted. Asynchronous ingestion started.",
         "source_checksum": file_checksum,
-        "poll_url": f"/api/v1/jobs/{job.id}"
+        "poll_url": f"/api/v1/jobs/{job.id}",
     }
+
+
+@app.get("/api/v1/jobs", response_model=list[IngestionJobResponse], tags=["Jobs"])
+def list_jobs(
+    status_filter: Optional[str] = Query(None, alias="status"),
+    limit: int = Query(50, ge=1, le=200),
+    db: Session = Depends(get_db),
+):
+    """List recent ingestion jobs (optionally filtered by status such as FAILED)."""
+    query = db.query(IngestionJob)
+    if status_filter:
+        query = query.filter(IngestionJob.status == status_filter.upper())
+    return query.order_by(IngestionJob.created_at.desc()).limit(limit).all()
+
+
+@app.post("/api/v1/jobs/{job_id}/retry", tags=["Jobs"])
+def retry_job(
+    request: Request,
+    job_id: str,
+    background_tasks: BackgroundTasks,
+    current_user: User = Depends(require_dataset_owner),
+    db: Session = Depends(get_db),
+):
+    """
+    Operator-visible recovery endpoint.
+    - COMPLETED jobs return 200 idempotent no-op (no double-counting).
+    - FAILED jobs re-queue a fresh OutboxEvent without fail_at_row to rebuild a new snapshot version.
+    """
+    job = db.query(IngestionJob).filter(IngestionJob.id == job_id).first()
+    if not job:
+        raise HTTPException(status_code=404, detail="IngestionJob not found.")
+
+    if job.status == "COMPLETED":
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={
+                "job_id": job.id,
+                "status": "COMPLETED",
+                "message": "Job already completed (idempotent no-op).",
+            },
+        )
+
+    if job.status in ("PENDING", "RUNNING"):
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={
+                "job_id": job.id,
+                "status": job.status,
+                "message": f"Job is currently {job.status}.",
+            },
+        )
+
+    request_id = getattr(request.state, "request_id", str(uuid.uuid4()))
+    next_attempt = (job.attempt_count or 0) + 1
+    dedup_key = f"job:{job.id}:retry:{next_attempt}"
+    job.status = "PENDING"
+    job.error_message = None
+    job.finished_at = None
+    job.dedup_key = dedup_key
+
+    outbox_evt = enqueue_outbox_event(
+        db=db,
+        job_id=job.id,
+        dedup_key=dedup_key,
+        fail_at_row=None,
+        request_id=request_id,
+    )
+    db.commit()
+
+    if settings.effective_queue_backend == "azure_servicebus":
+        relay_pending_outbox_events(db, limit=10)
+    else:
+        outbox_evt.status = "PUBLISHED"
+        outbox_evt.published_at = utc_now()
+        db.commit()
+        background_tasks.add_task(
+            run_background_ingestion,
+            job.id,
+            fail_at_row=None,
+            dedup_key=dedup_key,
+        )
+
+    log_event(
+        "INFO",
+        "JOB_RETRY_QUEUED",
+        request_id=request_id,
+        job_id=job.id,
+        actor=current_user.username,
+        dedup_key=dedup_key,
+    )
+
+    return JSONResponse(
+        status_code=status.HTTP_202_ACCEPTED,
+        content={
+            "job_id": job.id,
+            "request_id": request_id,
+            "status": "PENDING",
+            "message": "Failed job re-queued for recovery.",
+            "poll_url": f"/api/v1/jobs/{job.id}",
+        },
+    )
+
+
+@app.post("/api/v1/internal/outbox/relay", tags=["System"])
+def trigger_outbox_relay(
+    current_user: User = Depends(require_dataset_owner),
+    db: Session = Depends(get_db),
+):
+    """Relays any pending OutboxEvent rows to the configured durable queue."""
+    count = relay_pending_outbox_events(db, limit=50)
+    return {"relayed_count": count, "queue_backend": settings.effective_queue_backend}
 
 @app.get("/api/v1/jobs/{job_id}", response_model=IngestionJobResponse, tags=["Jobs"])
 def get_job_status(job_id: str, db: Session = Depends(get_db)):
@@ -303,7 +452,7 @@ def download_summary_file(
     version: Optional[int] = Query(None),
     db: Session = Depends(get_db)
 ):
-    """Download the summary result file for a version."""
+    """Download the summary result file for a version from Private Storage."""
     query = db.query(AggregateVersion).filter(
         AggregateVersion.dataset_id == dataset_id,
         AggregateVersion.status == "PUBLISHED"
@@ -316,23 +465,28 @@ def download_summary_file(
     if not selected_ver:
         raise HTTPException(status_code=404, detail="No published version found to download.")
 
-    summary_file = settings.STORAGE_DIR / f"result_summary_{dataset_id}_v{selected_ver.version_number}.json"
-    if not summary_file.exists():
+    content_bytes = storage_client.load_summary_json_bytes(dataset_id, selected_ver.version_number)
+    if content_bytes is None:
         raise HTTPException(status_code=404, detail="Result file not found on storage.")
 
-    return FileResponse(
-        path=summary_file,
-        filename=f"analytics_summary_v{selected_ver.version_number}.json",
-        media_type="application/json"
+    return Response(
+        content=content_bytes,
+        media_type="application/json",
+        headers={
+            "Content-Disposition": f'attachment; filename="analytics_summary_v{selected_ver.version_number}.json"'
+        },
     )
 
 @app.get("/api/v1/metrics", response_model=SystemMetricsResponse, tags=["Observability"])
 def get_system_metrics(db: Session = Depends(get_db)):
-    """Observability endpoint for dashboard latency, rows processed, and throughput."""
+    """Observability endpoint for dashboard latency, rows processed, validation errors, and throughput."""
     total_datasets = db.query(Dataset).count()
     total_jobs = db.query(IngestionJob).count()
     total_rows = db.query(func.sum(IngestionJob.rows_total)).scalar() or 0
+    total_quarantined = db.query(func.sum(IngestionJob.rows_quarantined)).scalar() or 0
+    total_bytes = db.query(func.sum(IngestionJob.processed_bytes)).scalar() or 0
     active_jobs = db.query(IngestionJob).filter(IngestionJob.status.in_(["PENDING", "RUNNING"])).count()
+    failed_jobs = db.query(IngestionJob).filter(IngestionJob.status == "FAILED").count()
     avg_throughput = db.query(func.avg(IngestionJob.rows_per_second)).filter(IngestionJob.status == "COMPLETED").scalar() or 0.0
 
     return SystemMetricsResponse(
@@ -341,7 +495,13 @@ def get_system_metrics(db: Session = Depends(get_db)):
         total_jobs=total_jobs,
         total_rows_processed=int(total_rows),
         active_jobs=active_jobs,
-        avg_throughput_rows_sec=round(float(avg_throughput), 2)
+        avg_throughput_rows_sec=round(float(avg_throughput), 2),
+        failed_jobs=failed_jobs,
+        validation_error_count=int(total_quarantined),
+        total_processed_bytes=int(total_bytes),
+        p95_dashboard_latency_ms=dashboard_latency_tracker.p95(),
+        queue_backend=settings.effective_queue_backend,
+        storage_backend=settings.effective_storage_backend,
     )
 
 @app.get("/", response_class=HTMLResponse, tags=["Web UI"])
@@ -451,11 +611,11 @@ def serve_web_dashboard():
         <div class="flex flex-wrap items-center gap-2 font-mono text-[11px]">
           <div class="px-3 py-1.5 rounded-xl border border-blue-200 bg-blue-50/80 dark:border-blue-900/60 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 font-semibold flex items-center space-x-1.5 shadow-sm">
             <span class="w-1.5 h-1.5 rounded-full bg-blue-500 animate-pulse"></span>
-            <span>P95 Latency: 36.46 ms</span>
+            <span id="badgeP95Latency">P95 Latency: 36.46 ms</span>
           </div>
           <div class="px-3 py-1.5 rounded-xl border border-purple-200 bg-purple-50/80 dark:border-purple-900/60 dark:bg-purple-950/40 text-purple-700 dark:text-purple-300 font-semibold flex items-center space-x-1.5 shadow-sm">
             <span class="w-1.5 h-1.5 rounded-full bg-purple-500"></span>
-            <span>10 Concurrent Readers</span>
+            <span id="badgeBackendMode">local • local</span>
           </div>
           <div class="px-3 py-1.5 rounded-xl border border-emerald-200 bg-emerald-50/80 dark:border-emerald-900/60 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 font-semibold flex items-center space-x-1.5 shadow-sm">
             <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
@@ -484,7 +644,10 @@ def serve_web_dashboard():
         <span id="alertMessage" class="ml-1">Worker crashed midway during ingestion.</span>
         <div class="text-xs text-rose-600 dark:text-rose-400/90 mt-1">Automatic Recovery: Incomplete snapshot rolled back. Dashboard continues serving last published snapshot with zero downtime.</div>
       </div>
-      <button onclick="document.getElementById('alertBanner').classList.add('hidden')" class="text-rose-600 dark:text-rose-400 hover:opacity-75 text-xs font-bold px-2 py-1">Dismiss</button>
+      <div class="flex items-center space-x-2 shrink-0">
+        <button id="retryJobBtn" onclick="retryFailedJob()" class="text-xs bg-rose-600 hover:bg-rose-700 text-white font-semibold px-3 py-1.5 rounded-lg transition cursor-pointer">Retry Failed Job (Recover)</button>
+        <button onclick="document.getElementById('alertBanner').classList.add('hidden')" class="text-rose-600 dark:text-rose-400 hover:opacity-75 text-xs font-bold px-2 py-1">Dismiss</button>
+      </div>
     </div>
 
     <!-- Upload Section -->
@@ -658,10 +821,52 @@ def serve_web_dashboard():
         if (res.ok) {
           const m = await res.json();
           document.getElementById('valAvgThroughput').innerText = m.avg_throughput_rows_sec.toLocaleString();
+          const p95Badge = document.getElementById('badgeP95Latency');
+          if (p95Badge && m.p95_dashboard_latency_ms > 0) {
+            p95Badge.innerText = 'Live P95: ' + m.p95_dashboard_latency_ms + ' ms';
+          }
+          const backendBadge = document.getElementById('badgeBackendMode');
+          if (backendBadge) {
+            backendBadge.innerText = m.queue_backend + ' • ' + m.storage_backend;
+          }
         }
       } catch (e) {}
     }
     loadMetrics();
+
+    async function retryFailedJob() {
+      if (!currentJobId) return;
+      const btn = document.getElementById('retryJobBtn');
+      btn.disabled = true;
+      btn.innerText = 'Retrying...';
+      try {
+        const res = await fetch('/api/v1/jobs/' + currentJobId + '/retry', {
+          method: 'POST',
+          headers: { 'Authorization': 'Bearer ' + activeToken }
+        });
+        if (res.status === 403) {
+          document.getElementById('rbacAlertBanner').classList.remove('hidden');
+          btn.disabled = false;
+          btn.innerText = 'Retry Failed Job (Recover)';
+          return;
+        }
+        if (res.ok) {
+          document.getElementById('progressContainer').classList.remove('hidden');
+          document.getElementById('progressBar').classList.remove('bg-rose-500');
+          document.getElementById('progressBar').classList.add('bg-zinc-900', 'dark:bg-zinc-100');
+          document.getElementById('progressBar').style.width = '60%';
+          document.getElementById('jobStatusText').innerText = 'Recovering job into new snapshot version...';
+          pollJobStatus(currentJobId);
+        } else {
+          alert('Retry failed: HTTP ' + res.status);
+        }
+      } catch (e) {
+        alert('Network error during retry');
+      } finally {
+        btn.disabled = false;
+        btn.innerText = 'Retry Failed Job (Recover)';
+      }
+    }
 
     // Auto-detect existing datasets on page load
     async function autoLoadExisting() {
@@ -795,6 +1000,8 @@ def serve_web_dashboard():
             document.getElementById('progressBar').style.width = '100%';
             document.getElementById('jobStatusText').innerText = 'Completed (' + job.rows_per_second.toLocaleString() + ' rows/sec)!';
             document.getElementById('uploadBtn').disabled = false;
+            document.getElementById('uploadBtn').innerText = 'Upload & Process';
+            document.getElementById('alertBanner').classList.add('hidden');
             await loadVersionList(job.dataset_id);
             fetchDashboard(job.dataset_id);
             fetchJobErrors(job.id);
@@ -805,6 +1012,7 @@ def serve_web_dashboard():
             document.getElementById('progressBar').classList.remove('bg-zinc-900', 'dark:bg-zinc-100');
             document.getElementById('progressBar').classList.add('bg-rose-500');
             document.getElementById('uploadBtn').disabled = false;
+            document.getElementById('uploadBtn').innerText = 'Upload & Process';
 
             // Trigger Alert Banner
             document.getElementById('alertMessage').innerText = job.error_message || 'Worker abruptly crashed midway.';

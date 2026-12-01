@@ -37,13 +37,16 @@ class IngestionJob(Base):
 
     id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     dataset_id = Column(String(36), ForeignKey("datasets.id"), nullable=False, index=True)
-    status = Column(String(32), default="PENDING", nullable=False, index=True) # PENDING, RUNNING, COMPLETED, FAILED, CANCELED
+    status = Column(String(36), default="PENDING", nullable=False, index=True) # PENDING, RUNNING, COMPLETED, FAILED, CANCELED
     progress_percent = Column(Float, default=0.0, nullable=False)
     rows_total = Column(Integer, default=0, nullable=False)
     rows_accepted = Column(Integer, default=0, nullable=False)
     rows_quarantined = Column(Integer, default=0, nullable=False)
     processed_bytes = Column(BigInteger, default=0, nullable=False)
     rows_per_second = Column(Float, default=0.0, nullable=False)
+    attempt_count = Column(Integer, default=0, nullable=False)
+    dedup_key = Column(String(128), nullable=True, index=True)
+    created_at = Column(DateTime, default=utc_now, nullable=False)
     started_at = Column(DateTime, nullable=True)
     finished_at = Column(DateTime, nullable=True)
     error_message = Column(Text, nullable=True)
@@ -96,3 +99,11 @@ class OutboxEvent(Base):
     retry_count = Column(Integer, default=0, nullable=False)
     created_at = Column(DateTime, default=utc_now, nullable=False)
     published_at = Column(DateTime, nullable=True)
+
+
+class ProcessedMessage(Base):
+    __tablename__ = "processed_messages"
+
+    dedup_key = Column(String(128), primary_key=True)
+    job_id = Column(String(36), ForeignKey("ingestion_jobs.id"), nullable=False, index=True)
+    processed_at = Column(DateTime, default=utc_now, nullable=False)
