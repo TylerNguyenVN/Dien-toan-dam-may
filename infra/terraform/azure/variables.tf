@@ -35,3 +35,9 @@ variable "analyst_api_token" {
   sensitive   = true
   default     = "analyst-token-2026"
 }
+
+variable "pg_sku_name" {
+  description = "PostgreSQL Flexible Server SKU (e.g., B_Standard_B1ms, B_Standard_B2s, GP_Standard_D2s_v3)"
+  type        = string
+  default     = "B_Standard_B2s"
+}

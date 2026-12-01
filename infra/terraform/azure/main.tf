@@ -149,7 +149,7 @@ resource "azurerm_postgresql_flexible_server" "pg" {
   public_network_access_enabled = false
   administrator_login           = "pgadmin"
   administrator_password        = random_password.pg_admin.result
-  sku_name                      = "B_Standard_B1ms"
+  sku_name                      = var.pg_sku_name
   storage_mb                    = 32768
   backup_retention_days         = 7
   geo_redundant_backup_enabled  = false
@@ -290,31 +290,26 @@ resource "azurerm_monitor_action_group" "ops" {
   }
 }
 
-resource "azurerm_monitor_scheduled_query_rules_alert_v2" "failure_drill" {
-  count                = var.alert_email != "" ? 1 : 0
-  name                 = "alert-${var.project_prefix}-job-failed"
-  resource_group_name  = azurerm_resource_group.main.name
-  location             = azurerm_resource_group.main.location
-  evaluation_frequency = "PT1M"
-  window_duration      = "PT5M"
-  scopes               = [azurerm_log_analytics_workspace.logs.id]
-  severity             = 2
-  description          = "Condition: JOB_FAILED count >= 1 in 5m window (1m evaluation, ~1-2m expected delay). First Recovery Action: Verify last PUBLISHED dashboard snapshot remains online, inspect failed job_id in /api/v1/jobs?status=FAILED and Service Bus DLQ, then trigger POST /api/v1/jobs/{job_id}/retry."
+resource "azurerm_monitor_metric_alert" "failure_drill" {
+  count               = var.alert_email != "" ? 1 : 0
+  name                = "alert-${var.project_prefix}-dlq-failure"
+  resource_group_name = azurerm_resource_group.main.name
+  scopes              = [azurerm_servicebus_namespace.sb.id]
+  severity            = 2
+  frequency           = "PT1M"
+  window_size         = "PT5M"
+  description         = "Condition: Service Bus DeadletteredMessages >= 1 in 5m window (1m evaluation, ~1-2m expected delay). First Recovery Action: Verify last PUBLISHED dashboard snapshot remains online, inspect failed job_id via GET /api/v1/jobs?status=FAILED and Log Analytics JOB_FAILED logs, then trigger POST /api/v1/jobs/{job_id}/retry."
 
   criteria {
-    query                   = "ContainerAppConsoleLogs_CL | where Log_s contains \"JOB_FAILED\""
-    time_aggregation_method = "Count"
-    threshold               = 1
-    operator                = "GreaterThanOrEqual"
-
-    failing_periods {
-      minimum_failing_periods_to_trigger_alert = 1
-      number_of_evaluation_periods             = 1
-    }
+    metric_namespace = "Microsoft.ServiceBus/namespaces"
+    metric_name      = "DeadletteredMessages"
+    aggregation      = "Maximum"
+    operator         = "GreaterThanOrEqual"
+    threshold        = 1
   }
 
   action {
-    action_groups = [azurerm_monitor_action_group.ops[0].id]
+    action_group_id = azurerm_monitor_action_group.ops[0].id
   }
 }
 
