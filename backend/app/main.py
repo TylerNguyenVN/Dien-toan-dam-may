@@ -14,7 +14,7 @@ from backend.app.auth import DEMO_USERS, User, get_current_user, require_dataset
 from backend.app.config import settings
 from backend.app.database import Base, engine, ensure_schema, get_db
 from backend.app.ingestion import IngestionEngine
-from backend.app.models import AggregateVersion, Dataset, IngestionJob, OutboxEvent, ValidationError, utc_now
+from backend.app.models import AggregateVersion, Dataset, IngestionJob, OutboxEvent, ProcessedMessage, ValidationError, utc_now
 from backend.app.observability import RequestContextMiddleware, dashboard_latency_tracker, log_event
 from backend.app.queue import enqueue_outbox_event, relay_pending_outbox_events
 from backend.app.schemas import (
@@ -377,6 +377,35 @@ def list_datasets(db: Session = Depends(get_db)):
     """List all registered datasets."""
     return db.query(Dataset).order_by(Dataset.created_at.desc()).all()
 
+
+@app.delete("/api/v1/datasets", tags=["Datasets"])
+def reset_demo_datasets(
+    request: Request,
+    current_user: User = Depends(require_dataset_owner),
+    db: Session = Depends(get_db),
+):
+    """Deletes all registered datasets, jobs, validation errors, outbox events, and snapshots for a clean demo start."""
+    request_id = getattr(request.state, "request_id", str(uuid.uuid4()))
+    db.query(ProcessedMessage).delete()
+    db.query(ValidationError).delete()
+    db.query(AggregateVersion).delete()
+    db.query(IngestionJob).delete()
+    db.query(OutboxEvent).delete()
+    deleted_datasets = db.query(Dataset).delete()
+    db.commit()
+    log_event(
+        "INFO",
+        "DEMO_DATA_RESET",
+        request_id=request_id,
+        actor=current_user.username,
+        deleted_datasets=deleted_datasets,
+    )
+    return {
+        "status": "reset",
+        "deleted_datasets": deleted_datasets,
+        "message": "All datasets, jobs, and snapshots cleared.",
+    }
+
 @app.get("/api/v1/datasets/{dataset_id}/versions", tags=["Dashboard"])
 def list_dataset_versions(dataset_id: str, db: Session = Depends(get_db)):
     """List all aggregate snapshot versions for a dataset."""
@@ -657,12 +686,13 @@ def serve_web_dashboard():
           <h2 class="text-lg font-semibold tracking-tight">Upload Transaction Dataset (CSV)</h2>
           <p class="text-sm text-zinc-500 dark:text-zinc-400">Target schema: <code>event_id, category, timestamp_utc, amount_minor</code>. Supports 100,000+ rows with async stream ingestion.</p>
         </div>
-        <!-- Version Selector -->
+        <!-- Version Selector & Reset -->
         <div id="versionSelectorBox" class="mt-3 sm:mt-0 flex items-center space-x-2">
           <label class="text-xs text-zinc-500 dark:text-zinc-400">Snapshot Version:</label>
           <select id="versionSelect" onchange="onVersionChange(this.value)" class="bg-zinc-50 border border-zinc-300 dark:bg-neutral-950 dark:border-neutral-800 text-xs rounded-lg px-3 py-1.5 text-zinc-800 dark:text-zinc-200 focus:outline-none focus:ring-1 focus:ring-zinc-400">
             <option value="latest">Latest Published</option>
           </select>
+          <button id="resetDemoBtn" onclick="handleResetDemo()" class="text-xs bg-zinc-100 hover:bg-rose-50 text-zinc-700 hover:text-rose-700 border border-zinc-300 hover:border-rose-300 dark:bg-neutral-950 dark:hover:bg-rose-950/50 dark:text-zinc-300 dark:hover:text-rose-300 dark:border-neutral-800 dark:hover:border-rose-900 px-3 py-1.5 rounded-lg transition font-medium cursor-pointer" title="Clear all demo datasets and snapshots">Reset Demo</button>
         </div>
       </div>
       
@@ -1216,6 +1246,60 @@ def serve_web_dashboard():
         return;
       }
       window.location.href = '/api/v1/jobs/' + currentJobId + '/quarantine/export';
+    }
+
+    async function handleResetDemo() {
+      if (!confirm('Reset all demo datasets, jobs, and snapshots back to empty?')) {
+        return;
+      }
+      const btn = document.getElementById('resetDemoBtn');
+      btn.disabled = true;
+      btn.innerText = 'Resetting...';
+      try {
+        const res = await fetch('/api/v1/datasets', {
+          method: 'DELETE',
+          headers: { 'Authorization': 'Bearer ' + activeToken }
+        });
+        if (res.status === 403) {
+          document.getElementById('rbacAlertBanner').classList.remove('hidden');
+          return;
+        }
+        if (!res.ok) {
+          alert('Reset failed: HTTP ' + res.status);
+          return;
+        }
+        if (pollInterval) clearInterval(pollInterval);
+        currentDatasetId = null;
+        currentJobId = null;
+        currentVersionNumber = null;
+        latestCategoriesData = null;
+
+        document.getElementById('kpiGrandTotal').innerText = '--';
+        document.getElementById('kpiAccepted').innerText = '--';
+        document.getElementById('kpiQuarantined').innerText = '--';
+        document.getElementById('kpiVersion').innerText = '--';
+        document.getElementById('valAvgThroughput').innerText = '0';
+        document.getElementById('versionSelect').innerHTML = '<option value="latest">Latest Published</option>';
+        document.getElementById('downloadBtn').classList.add('hidden');
+        document.getElementById('exportQuarantineBtn').classList.add('hidden');
+        document.getElementById('alertBanner').classList.add('hidden');
+        document.getElementById('progressContainer').classList.add('hidden');
+        document.getElementById('csvFileInput').value = '';
+        document.getElementById('failureDrillCheckbox').checked = false;
+
+        if (barChart) { barChart.destroy(); barChart = null; }
+        if (pieChart) { pieChart.destroy(); pieChart = null; }
+
+        document.getElementById('quarantineBadge').innerText = '0 Errors';
+        document.getElementById('quarantineBreakdownPills').innerHTML = '';
+        document.getElementById('errorTableBody').innerHTML = '<tr><td colspan="4" class="px-4 py-6 text-center text-zinc-400 dark:text-zinc-500">No quarantined samples loaded yet. Upload a dataset to inspect errors.</td></tr>';
+        loadMetrics();
+      } catch (e) {
+        alert('Network error while resetting demo data.');
+      } finally {
+        btn.disabled = false;
+        btn.innerText = 'Reset Demo';
+      }
     }
   </script>
 </body>

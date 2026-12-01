@@ -78,3 +78,27 @@ def test_dataset_owner_authorized_to_upload(client):
     assert data["status"] == "PENDING"
     assert "job_id" in data
     print("[RBAC TEST 3 PASSED] 202 Accepted on direct upload call by Dataset Owner.")
+
+
+def test_reset_datasets_enforces_rbac_and_clears_data(client):
+    """DELETE /api/v1/datasets must require DATASET_OWNER and clear all persisted datasets."""
+    res_no_auth = client.delete("/api/v1/datasets")
+    assert res_no_auth.status_code == 401
+
+    res_analyst = client.delete(
+        "/api/v1/datasets",
+        headers={"Authorization": "Bearer analyst-token-2026"},
+    )
+    assert res_analyst.status_code == 403
+
+    res_owner = client.delete(
+        "/api/v1/datasets",
+        headers={"Authorization": "Bearer owner-token-2026"},
+    )
+    assert res_owner.status_code == 200
+    assert res_owner.json()["status"] == "reset"
+
+    list_res = client.get("/api/v1/datasets")
+    assert list_res.status_code == 200
+    assert list_res.json() == []
+    print("[RBAC TEST 4 PASSED] Reset Demo enforces 401/403 and clears all datasets for Owner.")
