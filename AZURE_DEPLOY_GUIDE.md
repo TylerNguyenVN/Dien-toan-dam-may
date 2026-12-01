@@ -46,9 +46,14 @@ terraform apply -target=azurerm_container_registry.acr \
   -var="alert_email=$ALERT_EMAIL" \
   -auto-approve
 
-# 2.2 Build Docker image trực tiếp trên cloud (không cần cài Docker trên máy)
+# 2.2 Import Docker image đã build từ GitHub Actions (GHCR) vào ACR
+# (Lưu ý: gói Azure for Students chặn ACR Tasks `az acr build`, nên dùng `az acr import`)
 ACR_NAME=$(terraform output -raw acr_name)
-az acr build --registry "$ACR_NAME" --image csv-analytics:v1 ../../..
+az acr import \
+  --name "$ACR_NAME" \
+  --source ghcr.io/tylernguyenvn/dien-toan-dam-may:v1 \
+  --image csv-analytics:v1 \
+  --force
 ```
 
 ---
@@ -102,8 +107,12 @@ RG_NAME=$(terraform -chdir=infra/terraform/azure output -raw resource_group_name
 API_APP=$(terraform -chdir=infra/terraform/azure output -raw api_container_app_name)
 ACR_SERVER=$(terraform -chdir=infra/terraform/azure output -raw acr_login_server)
 
-# Deploy revision v2
-az acr build --registry "$ACR_NAME" --image csv-analytics:v2 .
+# Import revision v2 vào ACR (từ tag latest trên GHCR) và cập nhật revision mới
+az acr import \
+  --name "$ACR_NAME" \
+  --source ghcr.io/tylernguyenvn/dien-toan-dam-may:latest \
+  --image csv-analytics:v2 \
+  --force
 az containerapp update --name "$API_APP" --resource-group "$RG_NAME" \
   --image "${ACR_SERVER}/csv-analytics:v2" --revision-suffix v2
 
